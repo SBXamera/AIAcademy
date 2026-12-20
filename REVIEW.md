@@ -26,7 +26,9 @@ worker's reasoning.
 - For each AC in the spec: which test covers it, and does that test actually
   fail if the behavior is broken?
 - The `verify` command passes on the PR branch. Run it.
-- `git diff --name-only main...HEAD` lists only files in the task's `owns`.
+- `git diff --name-only main...HEAD` lists only files in the task's `owns`,
+  plus the task file itself. In the task file, only `status`, `attempts`,
+  `branch` and `## Notes` may change.
 - No new dependencies unless the spec's Constraints allow them.
 - Commit messages carry `Implements: REQ-NNN/AC-N` trailers.
 

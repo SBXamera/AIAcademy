@@ -32,6 +32,8 @@ work twice and their PRs conflict. Each task must have exactly one owner.
 - Changing a task's `status` field. Claiming and releasing touch only `.claim` files.
 - Detecting dependency cycles. Tasks in a cycle are never ready, so never claimed.
 - Validating or repairing task files beyond skipping unreadable ones (AC-9).
+- The moment between creating a claim file and writing its JSON, when a
+  concurrent `release_stale` sees it as invalid. Covered by a later spec (REQ-002).
 
 ## Interface
 
@@ -66,6 +68,8 @@ work twice and their PRs conflict. Each task must have exactly one owner.
   the current UTC time. It does not use file modification times. A claim is
   stale when its age is strictly greater than `max_age_s`.
 - Warnings go to `logging.getLogger("factory.queue")` at level WARNING.
+- `now` must carry a timezone. `release_stale` raises `ValueError` for a
+  `now` without one, before it reads or deletes any file.
 
 ## Acceptance criteria
 Every AC gets at least one test named `test_ac<N>_...`.
@@ -100,6 +104,8 @@ Every AC gets at least one test named `test_ac<N>_...`.
 - AC-14: Given a `queue_dir` that doesn't exist, `claim_next` returns `None`,
   `release_stale` returns `[]`, neither raises, and neither creates the directory.
 - AC-15: `claim_next(queue_dir, "")` raises `ValueError` and creates no files.
+- AC-16: Given a fresh valid claim, `release_stale(queue_dir, now=<datetime
+  without timezone>)` raises `ValueError` and the claim file still exists.
 
 ## Constraints
 - Python 3.11. Code in `factory/` uses the standard library only. Tests use pytest.
@@ -130,5 +136,8 @@ Every AC gets at least one test named `test_ac<N>_...`.
 - 2026-12-20: A missing `queue_dir` is an empty queue, not an error. (Sam)
 - 2026-12-20: `pyproject.toml` is added to `owns` for the pytest import path. (Sam)
 - 2026-12-20: Empty `worker_id` raises `ValueError`; `factory/__init__.py` is empty. (Sam)
+- 2026-12-20: A `now` without a timezone raises `ValueError` (AC-16). The first
+  review found that it made `release_stale` delete every claim. Rejecting it
+  is safer than guessing a timezone. (Sam, after review of PR #4)
 
 ## Open questions

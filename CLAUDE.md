@@ -12,7 +12,7 @@ are in `.claude/agents/`.
 - A spec's **Out of scope** list is binding. Don't build it, even when it looks
   helpful.
 - Tasks are in `tasks/`. The planner writes them; workers only update a task's
-  `status` and `notes`.
+  `status`, `attempts`, `branch` and `## Notes`.
 
 ## When something is unclear
 
