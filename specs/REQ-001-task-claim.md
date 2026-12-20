@@ -1,7 +1,7 @@
 ---
 id: REQ-001
 title: Workers claim tasks atomically
-status: approved
+status: in-progress
 approved_by: Sam
 priority: high
 depends_on: []
