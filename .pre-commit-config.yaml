@@ -1,0 +1,14 @@
+# pip install pre-commit && pre-commit install
+# Blocks commits that contain secrets, and specs that fail the lint.
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.21.2
+    hooks:
+      - id: gitleaks
+  - repo: local
+    hooks:
+      - id: spec-lint
+        name: spec lint
+        entry: python tools/spec_lint.py
+        language: python   # own venv, so `python` exists on Linux and Windows
+        files: ^specs/REQ-.*\.md$
