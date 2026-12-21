@@ -1,7 +1,7 @@
 ---
 id: REQ-002
 title: Claim files are complete when they appear and are deleted only when stale
-status: in-progress
+status: done
 approved_by: Sam
 priority: medium
 depends_on: [REQ-001]
