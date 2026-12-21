@@ -20,6 +20,7 @@ You implement exactly one task.
    `Implements: REQ-<NNN>/AC-<N>` trailer per criterion.
 7. Push the branch and open a PR titled `REQ-<NNN>-T<N>: <task title>`. Its body
    lists each covered AC with the test that proves it.
-8. Set the task's `status: review` and write handoff notes.
+8. Set the task's `status: review` and write handoff notes under the task
+   file's existing `## Notes` heading. Don't add other headings to the task file.
 
 When anything is unclear, follow "When something is unclear" in `CLAUDE.md`.
