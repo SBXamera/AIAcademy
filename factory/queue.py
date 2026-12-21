@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,8 +23,8 @@ class Task:
 def _parse_task(path: Path) -> Task:
     data = json.loads(path.read_text(encoding="utf-8"))
     created_at = datetime.fromisoformat(data["created_at"])
-    if created_at.tzinfo is None:
-        created_at = created_at.replace(tzinfo=timezone.utc)
+    if created_at.tzinfo is None or created_at.utcoffset() is None:
+        raise ValueError("created_at has no timezone")
     depends_on = data["depends_on"]
     if not isinstance(depends_on, list):
         raise TypeError("depends_on must be a list")
@@ -31,6 +32,8 @@ def _parse_task(path: Path) -> Task:
     status = data["status"]
     if not isinstance(task_id, str) or not isinstance(status, str):
         raise TypeError("id and status must be strings")
+    if task_id != path.stem:
+        raise ValueError(f"id {task_id!r} does not match file name")
     return Task(id=task_id, created_at=created_at, depends_on=list(depends_on), status=status)
 
 
@@ -64,15 +67,25 @@ def claim_next(queue_dir: Path, worker_id: str) -> Task | None:
 
     for task in ready:
         claim_path = queue_dir / f"{task.id}.claim"
+        fd, tmp_name = tempfile.mkstemp(
+            dir=queue_dir, prefix=f".{task.id}.", suffix=".claimtmp"
+        )
         try:
-            fd = os.open(claim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            continue
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(
-                {"worker": worker_id, "claimed_at": datetime.now(timezone.utc).isoformat()}, f
-            )
-        return task
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(
+                    {"worker": worker_id, "claimed_at": datetime.now(timezone.utc).isoformat()},
+                    f,
+                )
+            try:
+                os.link(tmp_name, claim_path)
+            except FileExistsError:
+                continue
+            return task
+        finally:
+            try:
+                os.unlink(tmp_name)
+            except OSError as exc:
+                log.warning("could not remove temporary file %s: %s", tmp_name, exc)
     return None
 
 
@@ -89,10 +102,16 @@ def release_stale(
 
     released = []
     for path in sorted(queue_dir.glob("*.claim")):
-        stale = False
         try:
-            claimed_at = datetime.fromisoformat(json.loads(path.read_text(encoding="utf-8"))["claimed_at"])
-            if claimed_at.tzinfo is None:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            log.warning("keeping claim %s: cannot read it (%s)", path.name, exc)
+            continue
+        try:
+            claimed_at = datetime.fromisoformat(json.loads(text)["claimed_at"])
+            if claimed_at.tzinfo is None or claimed_at.utcoffset() is None:
                 raise ValueError("claimed_at has no timezone")
             stale = (now - claimed_at).total_seconds() > max_age_s
         except Exception as exc:
@@ -102,6 +121,9 @@ def release_stale(
             try:
                 path.unlink()
             except FileNotFoundError:
+                continue
+            except OSError as exc:
+                log.warning("keeping stale claim %s: cannot delete it (%s)", path.name, exc)
                 continue
             released.append(path.stem)
     return released
