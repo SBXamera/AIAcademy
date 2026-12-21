@@ -1,7 +1,7 @@
 ---
 id: REQ-003
 title: Concurrent stale-claim releases never delete a live claim
-status: in-progress
+status: done
 approved_by: Sam
 priority: medium
 depends_on: [REQ-002]
