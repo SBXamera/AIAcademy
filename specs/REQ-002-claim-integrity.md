@@ -1,8 +1,8 @@
 ---
 id: REQ-002
 title: Claim files are complete when they appear and are deleted only when stale
-status: draft
-approved_by:
+status: approved
+approved_by: Sam
 priority: medium
 depends_on: [REQ-001]
 owns:
@@ -40,18 +40,31 @@ spec closes those gaps and the test gaps the reviews found.
 No signature changes. Behavior changes in `factory/queue.py`:
 
 - `claim_next` writes the claim JSON to a temporary file in `queue_dir`, then
-  creates `<task_id>.claim` with `os.link(temp, claim)`, then deletes the
-  temporary file. `os.link` raises `FileExistsError` when the claim exists:
-  that means another worker won, and `claim_next` tries the next ready task.
-- A temporary file's name starts with `.` and ends with `.claimtmp`, for
-  example `.T-1.4711.claimtmp`. Its name never ends in `.claim` or `.json`.
+  creates `<task_id>.claim` with `os.link(temp, claim)`. `os.link` raises
+  `FileExistsError` when the claim exists: that means another worker won, and
+  `claim_next` tries the next ready task. Any other `OSError` from `os.link`
+  is raised to the caller.
+- `claim_next` deletes every temporary file it created before it returns or
+  raises: after a successful link, after a lost race, and after any error.
+- A temporary file is created with
+  `tempfile.mkstemp(dir=queue_dir, prefix=f".{task_id}.", suffix=".claimtmp")`,
+  so its name is unique, starts with `.`, ends with `.claimtmp`, and never
+  ends in `.claim` or `.json`.
 - `release_stale` reads each claim. Content problems (invalid JSON, a missing
   or unusable `claimed_at`, as in REQ-001 AC-6 and AC-11) make the claim
   stale. An `OSError` while reading makes it not stale: the claim stays, and
   a warning naming the file is logged.
+- In `release_stale`, a `FileNotFoundError` while reading or deleting a claim
+  means another process removed it: the claim is skipped, its id isn't
+  returned, and no warning is logged. This rule comes before the `OSError`
+  rule above.
+- If deleting a stale claim raises any other `OSError`, the claim stays, its
+  id isn't returned, a warning naming the file is logged, and nothing is raised.
 - A task file is unusable, and is skipped with a warning as in REQ-001 AC-9,
   when its `id` differs from its file name without `.json`, or when its
   `created_at` has no timezone.
+- A dependency whose task file is unusable counts as not done, whatever its
+  `status` says, so its dependents are never claimed.
 
 ## Acceptance criteria
 Every AC gets at least one test named `test_ac<N>_...`.
@@ -80,6 +93,22 @@ Every AC gets at least one test named `test_ac<N>_...`.
 - AC-8: A task file whose `created_at` has no timezone is never claimed, and
   `claim_next` logs one warning naming the file.
 - AC-9: All tests in `tests/test_queue_claim.py` still pass.
+- AC-10: Given one ready task and `os.link` raising `FileExistsError`
+  (simulated in the test), `claim_next` returns `None` and `queue_dir` holds
+  no `.claimtmp` file.
+- AC-11: Given `os.link` raising `PermissionError` (simulated in the test),
+  `claim_next` raises that error, and `queue_dir` holds no `.claim` file and
+  no `.claimtmp` file for that task.
+- AC-12: Given 20 ready tasks and 20 threads in one process calling
+  `claim_next` at the same time, each thread gets a different task, all 20
+  tasks have a `.claim` file, and `queue_dir` holds no `.claimtmp` file.
+- AC-13: Given task `T-2` that depends on `T-1`, where `T-1.json` has status
+  `done` but `id` `T-9`, `claim_next` never returns `T-2`.
+- AC-14: Given a claim whose read raises `FileNotFoundError` (simulated in the
+  test), `release_stale` doesn't return its id, logs no warning, and doesn't raise.
+- AC-15: Given a stale claim whose delete raises `PermissionError` (simulated
+  in the test), `release_stale` keeps the file, doesn't return its id, logs
+  one warning naming it, and doesn't raise.
 
 ## Constraints
 - Python 3.11. Code in `factory/` uses the standard library only. Tests use pytest.
@@ -89,12 +118,23 @@ Every AC gets at least one test named `test_ac<N>_...`.
   O_CREAT | O_EXCL ...)`" with the `os.link` approach in Interface.
 
 ## Decisions
-- 2026-12-20: Proposed: create claims with `os.link` from a complete temporary
-  file, so a claim is never visible half-written. (Claude, for Sam to decide)
-- 2026-12-20: Proposed: a read error isn't evidence that a claim is stale, so
-  the claim is kept. (Claude, for Sam to decide)
-- 2026-12-20: Proposed: a task `created_at` without a timezone is unusable,
+- 2026-12-21: Create claims with `os.link` from a complete temporary file, so a
+  claim is never visible half-written. Chosen over a grace period, which would
+  need file times and a guessed number of seconds. (Sam)
+- 2026-12-21: A read error isn't evidence that a claim is stale, so the claim
+  is kept and a warning is logged. (Sam)
+- 2026-12-21: A task `created_at` without a timezone is unusable,
   matching how REQ-001 treats `claimed_at` and `now`. This replaces the
-  worker's choice in PR #4 to read it as UTC. (Claude, for Sam to decide)
+  worker's choice in PR #4 to read it as UTC. (Sam)
+- 2026-12-21: `claim_next` always removes its own temporary files; leftovers
+  come only from crashes (AC-4). Errors from `os.link` other than a lost race
+  are raised. (Sam, readiness check)
+- 2026-12-21: Temporary file names come from `tempfile.mkstemp`, so two claims
+  in one process can't collide. (Sam)
+- 2026-12-21: A dependency with an unusable task file counts as not done, like
+  a missing one in REQ-001. (Sam)
+- 2026-12-21: A claim that disappears during `release_stale` was removed by
+  someone else: skipped without a warning. A failed delete keeps the claim,
+  with a warning. (Sam)
 
 ## Open questions
