@@ -11,6 +11,8 @@ from pathlib import Path
 
 log = logging.getLogger("factory.queue")
 
+RELEASE_LOCK_TIMEOUT_S = 300
+
 
 @dataclass
 class Task:
@@ -76,6 +78,7 @@ def claim_next(queue_dir: Path, worker_id: str) -> Task | None:
                     {"worker": worker_id, "claimed_at": datetime.now(timezone.utc).isoformat()},
                     f,
                 )
+            os.chmod(tmp_name, 0o644)
             try:
                 os.link(tmp_name, claim_path)
             except FileExistsError:
@@ -89,6 +92,61 @@ def claim_next(queue_dir: Path, worker_id: str) -> Task | None:
     return None
 
 
+def _lock_is_fresh(lock_path: Path, now: datetime) -> bool | None:
+    """True: respect the lock. False: old or unusable, break it. None: it vanished."""
+    try:
+        with open(lock_path, encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        log.warning("cannot read release lock %s: %s", lock_path.name, exc)
+        return True
+    try:
+        locked_at = datetime.fromisoformat(json.loads(text)["locked_at"])
+        if locked_at.tzinfo is None or locked_at.utcoffset() is None:
+            raise ValueError("locked_at has no timezone")
+        return (now - locked_at).total_seconds() <= RELEASE_LOCK_TIMEOUT_S
+    except Exception:
+        return False
+
+
+def _take_release_lock(queue_dir: Path, now: datetime) -> Path | None:
+    """Create .release.lock; return its path, or None if another releaser holds it."""
+    lock_path = queue_dir / ".release.lock"
+    fd, tmp_name = tempfile.mkstemp(dir=queue_dir, prefix=".release.", suffix=".claimtmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid(), "locked_at": now.isoformat()}, f)
+        try:
+            os.link(tmp_name, lock_path)
+            return lock_path
+        except FileExistsError:
+            pass
+        fresh = _lock_is_fresh(lock_path, now)
+        if fresh:
+            return None
+        try:
+            if fresh is False:
+                log.warning("breaking old or unusable release lock %s", lock_path.name)
+            os.unlink(lock_path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log.warning("cannot delete old release lock %s: %s", lock_path.name, exc)
+            return None
+        try:
+            os.link(tmp_name, lock_path)
+        except FileExistsError:
+            return None
+        return lock_path
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except OSError as exc:
+            log.warning("could not remove temporary file %s: %s", tmp_name, exc)
+
+
 def release_stale(
     queue_dir: Path, max_age_s: int = 3600, now: datetime | None = None
 ) -> list[str]:
@@ -100,6 +158,19 @@ def release_stale(
     if not queue_dir.is_dir():
         return []
 
+    lock_path = _take_release_lock(queue_dir, now)
+    if lock_path is None:
+        return []
+    try:
+        return _release_claims(queue_dir, max_age_s, now)
+    finally:
+        try:
+            os.unlink(lock_path)
+        except OSError as exc:
+            log.warning("could not remove release lock %s: %s", lock_path.name, exc)
+
+
+def _release_claims(queue_dir: Path, max_age_s: int, now: datetime) -> list[str]:
     released = []
     for path in sorted(queue_dir.glob("*.claim")):
         try:
