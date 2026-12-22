@@ -1,7 +1,7 @@
 ---
 id: REQ-007
 title: An orchestrator runs one spec's tasks one at a time, from plan to pull requests awaiting merge
-status: in-progress
+status: done
 approved_by: Sam
 priority: high
 depends_on: [REQ-004, REQ-006]
@@ -362,5 +362,9 @@ The fake for `git worktree add --detach` fills the folder from a test fixture.
 - 2026-12-22: If posting a saved review fails, the next run posts the saved
   review and acts on its verdict instead of paying for a new review. Found in
   the review of PR #25. (Sam)
+- 2026-12-22: With an open plan PR and the budget used up, the run exits 4,
+  not 3: no agent would start, and the person has to merge the plan PR
+  first. Found in the review of PR #23; Sam kept exit 4 when sending T1 back
+  for attempt 2. (Sam)
 
 ## Open questions
