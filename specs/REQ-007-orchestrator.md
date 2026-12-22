@@ -73,7 +73,8 @@ State file `.factory/<spec-id>.json`:
 been started. The orchestrator is the only writer.
 
 What one run does (it works until it reaches a gate, then exits):
-1. Read the spec (REQ-004). Exit 2 if it can't be run.
+1. Read the spec (REQ-004). Exit 2 if it can't be run, including when
+   `max_usd` isn't a finite number above 0 (`inf` and `nan` are rejected).
 2. `git fetch origin`. Read the task files of `origin/main` (by checking out
    `origin/main` into a temporary worktree, or with `git show`).
 3. No task files on `origin/main`:
@@ -139,8 +140,8 @@ Every AC gets at least one test named `test_ac<N>_...`. Tests replace
 `run_command` and `factory.agents.run_agent` with fakes that record every call
 and return scripted results, so no real git, GitHub CLI or Claude command runs.
 
-- AC-1: A spec with `status: draft`, and a spec id with no spec file, each exit
-  2 with no recorded command or agent call.
+- AC-1: A spec with `status: draft`, a spec id with no spec file, and a spec
+  with `max_usd: inf` each exit 2 with no recorded command or agent call.
 - AC-2: No task files on `origin/main` and no open plan PR: the planner runs
   once in a worktree on `req-<nnn>/plan`; then commit, push and `pr create`
   are called in that order; the URL is printed; exit 4; no worker runs.
@@ -199,5 +200,10 @@ and return scripted results, so no real git, GitHub CLI or Claude command runs.
   person gave by hand during REQ-001 and REQ-002. (Claude, for Sam to decide)
 - 2026-12-21: Proposed: the review text is posted as a PR comment, so a
   person sees it before merging. (Claude, for Sam to decide)
+
+- 2026-12-21: Proposed: a budget that isn't a finite number above 0 means the
+  spec can't be run. The review of PR #16 found that the REQ-004 reader
+  accepts `max_usd: inf`, which would disable the budget check. (Claude, for
+  Sam to decide)
 
 ## Open questions

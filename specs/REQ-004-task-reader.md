@@ -1,7 +1,7 @@
 ---
 id: REQ-004
 title: Spec and task files can be read into Python objects
-status: in-progress
+status: done
 approved_by: Sam
 priority: high
 depends_on: []
