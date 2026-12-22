@@ -101,7 +101,7 @@ def budget_cap(ctx: Context) -> Decimal:
     Raises Stop(3) when less than 0.15 USD is left; otherwise returns what is
     left, rounded down to cents, to pass to run_logged_agent as the cap.
     """
-    remaining = remaining_usd(ctx.spec.max_usd, agents.spent_usd(ctx.cost_log, ctx.spec_id))
+    remaining = remaining_usd(ctx.spec.max_usd, read_spent(ctx.cost_log, ctx.spec_id))
     if remaining < MIN_REMAINING:
         print(f"budget used up: {remaining} USD left of {ctx.spec.max_usd}")
         raise Stop(3)
@@ -245,15 +245,216 @@ def print_summary(ctx: Context) -> None:
         print(f"{t.id} {state} {entry.get('pr_url', '')}".rstrip())
 
 
-def build_tasks(ctx: Context) -> None:
-    """Steps 4 to 6 and 9 are REQ-007-T2. Until then, stop with a clear message."""
-    print_summary(ctx)
-    print("tasks exist on origin/main, but building them is not implemented yet "
-          "(REQ-007-T2 replaces this placeholder)")
-    raise Stop(4)
+VERDICTS = ("APPROVE", "CHANGES REQUESTED", "NEEDS HUMAN")
+
+
+def verdict_of(review: str) -> str:
+    """The last non-empty line, trimmed and compared exactly; else NEEDS HUMAN."""
+    lines = [ln.strip() for ln in review.splitlines() if ln.strip()]
+    return lines[-1] if lines and lines[-1] in VERDICTS else "NEEDS HUMAN"
+
+
+def entry_of(ctx: Context, task_id: str) -> dict:
+    entry = ctx.state["tasks"].setdefault(task_id, {})
+    for key, default in (("attempts", 0), ("state", ""), ("pr_url", ""), ("verdict", ""), ("review_file", "")):
+        entry.setdefault(key, default)
+    if isinstance(entry["attempts"], bool) or not isinstance(entry["attempts"], int):
+        raise fail(f"{ctx.state_path}: attempts of {task_id} must be a whole number", 2)
+    return entry
+
+
+def task_class(t: TaskFile, entry: dict, merged: set[str]) -> str:
+    """done, awaiting_merge, blocked, needs_human, or buildable."""
+    state = entry.get("state", "")
+    if t.status == "done" or t.id in merged:
+        return "done"
+    if state in ("awaiting_merge", "blocked", "needs_human"):
+        return state
+    if t.status == "blocked" and state != "building":  # a person's `building` wins
+        return "blocked"
+    return "buildable"
+
+
+def classify(ctx: Context, merged: set[str]) -> dict[str, str]:
+    return {t.id: task_class(t, ctx.state["tasks"].get(t.id, {}), merged) for t in ctx.tasks}
+
+
+def check_merges(ctx: Context) -> set[str]:
+    """Step 4: ask GitHub about every task waiting for a merge. Returns merged ids."""
+    merged: set[str] = set()
+    for t in ctx.tasks:
+        entry = ctx.state["tasks"].get(t.id, {})
+        if t.status == "done" or entry.get("state") != "awaiting_merge":
+            continue
+        url = entry.get("pr_url", "")
+        if not url:
+            print(f"{t.id} is awaiting_merge but the state file has no PR URL")
+            entry_of(ctx, t.id)["state"] = "needs_human"
+            ctx.save_state()
+            continue
+        r = check([gh(), "pr", "view", url, "--json", "state"], ctx.root)
+        try:
+            pr_state = json.loads(r.stdout).get("state", "")
+        except (ValueError, AttributeError):
+            print(f"cannot read the answer of gh pr view {url}: {r.stdout!r}", file=sys.stderr)
+            raise Stop(4) from None
+        if pr_state == "MERGED":
+            merged.add(t.id)
+        elif pr_state == "CLOSED":
+            print(f"{t.id}: {url} was closed without a merge")
+            entry_of(ctx, t.id)["state"] = "needs_human"
+            ctx.save_state()
+    return merged
+
+
+def open_prs(ctx: Context, branch: str) -> list[str]:
+    r = check([gh(), "pr", "list", "--head", branch, "--state", "open", "--json", "url"], ctx.root)
+    try:
+        return [p["url"] for p in json.loads(r.stdout or "[]")]
+    except (ValueError, KeyError, TypeError):
+        print(f"cannot read the answer of gh pr list: {r.stdout!r}", file=sys.stderr)
+        raise Stop(4) from None
+
+
+def save_text(ctx: Context, name: str, text: str) -> str:
+    folder = ctx.root / ".factory" / ctx.spec_id
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text(text, encoding="utf-8")
+    return f".factory/{ctx.spec_id}/{name}"
+
+
+def worker_prompt(ctx: Context, t: TaskFile, entry: dict, branch: str, attempt: int,
+                  pr_url: str | None, merged_deps: list[str]) -> str:
+    lines = [f"Implement task {t.id}. Read the task file tasks/{t.id}.md and the spec file "
+             f"{ctx.spec_path} from origin/main (git fetch origin, then git show origin/main:<path>).",
+             f"Use the branch named in the prompt: {branch}",
+             f"This is attempt {attempt}; write this attempt number given in the prompt into the task file."]
+    for dep in merged_deps:
+        lines.append(f"Dependency {dep}: its pull request is merged (its task file may not say done yet).")
+    if pr_url:
+        lines.append(f"Rework mode: the open pull request is {pr_url}. Reuse its branch and do not open a new PR.")
+        review = ""
+        if entry["review_file"]:
+            try:
+                review = (ctx.root / entry["review_file"]).read_text(encoding="utf-8")
+            except OSError:
+                review = ""
+        if review:
+            lines.append("Address this review:\n\n" + review)
+        else:
+            lines.append("No review exists yet; work from the PR and the task file.")
+    return "\n".join(lines)
+
+
+def build_task(ctx: Context, t: TaskFile, merged: set[str]) -> None:
+    """Step 6 for one task: worker, reviewer, rework, until it reaches a gate."""
+    branch = f"req-{ctx.nnn}/{t.id.lower()}"
+    entry = entry_of(ctx, t.id)
+    max_attempts = ctx.spec.max_attempts
+
+    def stop_with(state: str) -> None:
+        entry["state"] = state
+        ctx.save_state()
+
+    while True:
+        urls = open_prs(ctx, branch)
+        if entry["state"] == "review":
+            if not urls:
+                print(f"{t.id} was in review but has no open PR on {branch}")
+                return stop_with("needs_human")
+            attempt = entry["attempts"]
+            pr_url = urls[0]
+        else:
+            attempt = entry["attempts"] + 1
+            if attempt > max_attempts:
+                print(f"{t.id}: {max_attempts} attempts used up")
+                return stop_with("blocked")
+            cap = budget_cap(ctx)
+            entry["attempts"], entry["state"] = attempt, "building"
+            ctx.save_state()
+            merged_deps = [d for d in t.depends_on if d in merged
+                           and next((x.status for x in ctx.tasks if x.id == d), "") != "done"]
+            prompt = worker_prompt(ctx, t, entry, branch, attempt, urls[0] if urls else None, merged_deps)
+            result = run_logged_agent(ctx, "worker", prompt, ctx.root, t.id, attempt, cap)
+            if not result.ok:
+                print(f"{t.id}: worker failed ({result.reason}): {result.text}")
+                save_text(ctx, f"{t.id}-worker-{attempt}.md", result.text)
+                return stop_with("needs_human")
+            urls = open_prs(ctx, branch)
+            if not urls:
+                print(f"{t.id}: the worker opened no PR on {branch}")
+                save_text(ctx, f"{t.id}-worker-{attempt}.md", result.text)
+                return stop_with("needs_human")
+            pr_url = urls[0]
+
+        cap = budget_cap(ctx)
+        entry["state"], entry["pr_url"] = "review", pr_url
+        ctx.save_state()
+        prompt = (f"Review the pull request {pr_url}. The task file is tasks/{t.id}.md "
+                  f"and the spec file is {ctx.spec_path}.")
+        result = run_logged_agent(ctx, "reviewer", prompt, ctx.root, t.id, attempt, cap)
+        if not result.ok:
+            print(f"{t.id}: reviewer failed ({result.reason}): {result.text}")
+            return stop_with("needs_human")
+        review_file = save_text(ctx, f"{t.id}-review-{attempt}.md", result.text)
+        verdict = verdict_of(result.text)
+        entry["review_file"], entry["verdict"] = review_file, verdict
+        ctx.save_state()
+        check([gh(), "pr", "comment", pr_url, "--body-file", str(ctx.root / review_file)], ctx.root)
+        if verdict == "APPROVE":
+            return stop_with("awaiting_merge")
+        if verdict == "NEEDS HUMAN":
+            return stop_with("needs_human")
+        stop_with("building")  # CHANGES REQUESTED: rework next, even if the run stops now
+
+
+def print_summary(ctx: Context, merged: set[str]) -> int:
+    """Step 9. Returns the exit code: 4 when any task needs a person."""
+    code = 0
+    for t in ctx.tasks:
+        entry = ctx.state["tasks"].get(t.id, {})
+        cls = task_class(t, entry, merged)
+        label = cls if cls != "buildable" else (entry.get("state") or t.status)
+        if label in ("blocked", "needs_human"):
+            code = 4
+        print(f"{t.id} {label} {entry.get('pr_url', '')}".rstrip())
+    return code
+
+
+def build_tasks(ctx: Context) -> int:
+    """Steps 4 to 6 and 9. Returns the exit code."""
+    merged: set[str] = set()
+    try:
+        merged = check_merges(ctx)
+        while True:
+            cls = classify(ctx, merged)
+            ready = [t for t in ctx.tasks if cls[t.id] == "buildable"
+                     and all(cls.get(d) == "done" for d in t.depends_on)]
+            if not ready:
+                break
+            build_task(ctx, ready[0], merged)
+    finally:
+        code = print_summary(ctx, merged)
+    return code
 
 
 # ------------------------------------------------------------------ run
+
+def next_step(tasks: list[TaskFile], state: dict, max_attempts: int) -> str:
+    """For --dry-run: the next build step from local files only."""
+    entries = state["tasks"]
+    cls = {t.id: task_class(t, entries.get(t.id, {}), set()) for t in tasks}
+    for t in tasks:
+        if cls[t.id] == "buildable" and all(cls.get(d) == "done" for d in t.depends_on):
+            e = entries.get(t.id, {})
+            if e.get("state") == "review":
+                return f"run the reviewer on {t.id} (if its PR is open)"
+            attempt = e.get("attempts", 0) + 1
+            if attempt > max_attempts:
+                return f"mark {t.id} blocked (attempt {attempt} is over the limit of {max_attempts})"
+            return f"run the worker on {t.id} as attempt {attempt}"
+    return "no task is ready to build (waiting for merges or a person)"
+
 
 def dry_run(root: Path, spec_id: str) -> int:
     spec, _ = load_spec(root, spec_id)
@@ -261,14 +462,15 @@ def dry_run(root: Path, spec_id: str) -> int:
     load_state(root, spec_id)
     spent = read_spent(root / "logs" / "costs.csv", spec_id)
     left = remaining_usd(spec.max_usd, spent)
-    step = "build the next ready task" if tasks else "run the planner and open a plan PR"
+    step = (next_step(tasks, load_state(root, spec_id), spec.max_attempts)
+            if tasks else "run the planner and open a plan PR")
     print(f"next step: {step}")
     print(f"remaining budget: {left} USD")
     print("dry run: GitHub and origin/main were not checked")
     return 0
 
 
-def execute(root: Path, spec_id: str) -> None:
+def execute(root: Path, spec_id: str) -> int:
     folder = Path(tempfile.mkdtemp())
     try:
         check(["git", "fetch", "origin"], root)
@@ -282,8 +484,7 @@ def execute(root: Path, spec_id: str) -> None:
         read_spent(ctx.cost_log, spec_id)
         if not ctx.tasks:
             plan(ctx)
-        else:
-            build_tasks(ctx)
+        return build_tasks(ctx)
     finally:
         run_command(["git", "worktree", "remove", "--force", str(folder)], root)
         shutil.rmtree(folder, ignore_errors=True)
@@ -314,8 +515,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             os.write(fd, str(os.getpid()).encode())
             os.close(fd)
-            execute(root, spec_id)
-            return 0
+            return execute(root, spec_id)
         finally:
             try:
                 lock.unlink()

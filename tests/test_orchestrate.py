@@ -53,6 +53,9 @@ def done(args=(), stdout="", rc=0, stderr=""):
     return subprocess.CompletedProcess(list(args), rc, stdout, stderr)
 
 
+ALL_CALLS: list[tuple[list[str], Path]] = []  # every FakeCommands call of the current test (AC-13)
+
+
 class FakeCommands:
     """Records every run_command call; returns scripted results.
 
@@ -83,6 +86,7 @@ class FakeCommands:
     def __call__(self, args, cwd):
         args = list(args)
         self.calls.append((args, Path(cwd)))
+        ALL_CALLS.append((args, Path(cwd)))
         for prefix, result in reversed(self.rules):
             if tuple(args[:len(prefix)]) == prefix:
                 return result(args, cwd) if callable(result) else result
@@ -397,7 +401,7 @@ def test_ac24_origin_draft_working_tree_approved_exits_2(world):
 def test_ac24_tasks_only_on_origin_are_not_planned_again(world):
     write_tree(world.origin, tasks=[(1, "ready", [], 0)])  # working tree has none
     world.run("REQ-007")
-    assert world.agents.calls == []
+    assert world.agents.of("planner") == []
     assert not any(n.startswith("git worktree add") and "-b" in n for n in world.commands.names())
 
 
@@ -428,3 +432,456 @@ def test_ac9_run_logged_agent_logs_cap_for_timeout(world):
     world.run("REQ-007")
     row = world.cost_rows()[0].split(",")
     assert row[5] == "1.0000" and row[7] == "timeout"
+
+
+# ================================================================ REQ-007-T2
+
+def forbidden_calls(calls):
+    """AC-13: calls that must never be made."""
+    temp = {a[4] for a, _ in calls if a[:4] == ["git", "worktree", "add", "--detach"]}
+    bad = []
+    for a, _ in calls:
+        line = " ".join(a)
+        if (a[:3] == ["gh", "pr", "merge"] or a[:2] == ["git", "merge"]
+                or (a[:2] == ["git", "push"] and ("--force" in a or "-f" in a))
+                or a[:3] == ["git", "reset", "--hard"]
+                or (a[:2] == ["git", "branch"] and ("-D" in a or "-d" in a))
+                or (a[:3] == ["git", "worktree", "remove"] and not set(a[3:]) & temp)):
+            bad.append(line)
+    return bad
+
+
+@pytest.fixture(autouse=True)
+def ac13_no_forbidden_calls():
+    ALL_CALLS.clear()
+    yield
+    assert forbidden_calls(ALL_CALLS) == []
+
+
+def test_ac13_checker_detects_forbidden_calls():
+    temp = [(["git", "worktree", "add", "--detach", "/t", "origin/main"], Path("."))]
+    for args in (["gh", "pr", "merge", "1"], ["git", "merge", "x"], ["git", "push", "--force"],
+                 ["git", "push", "-f"], ["git", "reset", "--hard"], ["git", "branch", "-D", "x"],
+                 ["git", "branch", "-d", "x"], ["git", "worktree", "remove", "--force", "/other"]):
+        assert forbidden_calls(temp + [(args, Path("."))]), args
+    assert not forbidden_calls(temp + [(["git", "worktree", "remove", "--force", "/t"], Path("."))])
+
+
+T1, T2 = "REQ-007-T1", "REQ-007-T2"
+
+
+def pr_after_worker(world, n, url=None):
+    """gh pr list for task n's branch: no PR until a worker for it has run."""
+    url = url or f"https://github.com/x/y/pull/{n}"
+    branch = f"req-007/req-007-t{n}"
+
+    def answer(args, cwd):
+        ran = any(c["agent"] == "worker" and f"REQ-007-T{n}" in c["prompt"] for c in world.agents.calls)
+        return done(args, json.dumps([{"url": url}]) if ran else "[]")
+    world.commands.on(f"gh pr list --head {branch}", answer)
+    return url
+
+
+def review(verdict, body="Looks fine."):
+    return AgentResult(True, f"{body}\n\n{verdict}\n", 0.10, "success", 0)
+
+
+def build_world(world, tasks, **kw):
+    write_tree(world.origin, tasks=tasks, **kw)
+    write_tree(world.root, tasks=tasks, **kw)
+
+
+def state_of(world, task=T1):
+    return json.loads(world.state_file().read_text(encoding="utf-8"))["tasks"][task]
+
+
+def worker_prompts(world):
+    return [c["prompt"] for c in world.agents.of("worker")]
+
+
+# ---------------------------------------------------------------- AC-5
+
+def test_ac5_approved_but_unmerged_dependency_blocks_next_task(world, capsys):
+    build_world(world, [(1, "ready", [], 0), (2, "ready", [T1], 0)])
+    pr_after_worker(world, 1)
+    world.agents.script("reviewer", review("APPROVE"))
+    assert world.run("REQ-007") == 0
+    assert len(world.agents.of("worker")) == 1 and T1 in worker_prompts(world)[0]
+    assert state_of(world)["state"] == "awaiting_merge"
+    assert T2 not in world.state_file().read_text(encoding="utf-8")
+    out = capsys.readouterr().out
+    assert f"{T1} awaiting_merge https://github.com/x/y/pull/1" in out
+    assert f"{T2} ready" in out
+
+
+def test_ac5_merged_dependency_unlocks_next_task_and_prompt_says_merged(world):
+    build_world(world, [(1, "review", [], 1), (2, "ready", [T1], 0)])
+    world.write_state({T1: {"attempts": 1, "state": "awaiting_merge", "pr_url": "https://github.com/x/y/pull/1",
+                            "verdict": "APPROVE", "review_file": ""}})
+    world.commands.on("gh pr view", done(stdout='{"state": "MERGED"}'))
+    pr_after_worker(world, 2)
+    world.agents.script("reviewer", review("APPROVE"))
+    assert world.run("REQ-007") == 0
+    prompts = worker_prompts(world)
+    assert len(prompts) == 1 and T2 in prompts[0]
+    assert f"Dependency {T1}: its pull request is merged" in prompts[0]
+    assert state_of(world, T2)["state"] == "awaiting_merge"
+
+
+def test_ac5_open_dependency_pr_leaves_task_waiting(world):
+    build_world(world, [(1, "review", [], 1), (2, "ready", [T1], 0)])
+    world.write_state({T1: {"attempts": 1, "state": "awaiting_merge", "pr_url": "U", "verdict": "APPROVE",
+                            "review_file": ""}})
+    world.commands.on("gh pr view", done(stdout='{"state": "OPEN"}'))
+    assert world.run("REQ-007") == 0
+    assert world.agents.calls == []
+
+
+# ---------------------------------------------------------------- AC-6
+
+def test_ac6_three_changes_requested_then_blocked(world, capsys):
+    build_world(world, [(1, "ready", [], 0)])
+    url = pr_after_worker(world, 1)
+    world.agents.script("reviewer", review("CHANGES REQUESTED", "fix A"),
+                        review("CHANGES REQUESTED", "fix B"), review("CHANGES REQUESTED", "fix C"))
+    assert world.run("REQ-007") == 4
+    prompts = worker_prompts(world)
+    assert len(prompts) == 3
+    assert url not in prompts[0]
+    assert url in prompts[1] and "fix A" in prompts[1]
+    assert url in prompts[2] and "fix B" in prompts[2] and "fix A" not in prompts[2]
+    files = sorted(p.name for p in (world.root / ".factory" / "REQ-007").iterdir())
+    assert files == [f"{T1}-review-{n}.md" for n in (1, 2, 3)]
+    assert state_of(world)["state"] == "blocked"
+    assert state_of(world)["attempts"] == 3
+    assert state_of(world)["review_file"].endswith(f"{T1}-review-3.md")
+    assert f"{T1} blocked" in capsys.readouterr().out
+    assert sum(n.startswith("gh pr comment") for n in world.commands.names()) == 3
+
+
+def test_ac6_review_is_posted_as_pr_comment_from_saved_file(world):
+    build_world(world, [(1, "ready", [], 0)])
+    url = pr_after_worker(world, 1)
+    world.agents.script("reviewer", review("APPROVE", "unique review words"))
+    world.run("REQ-007")
+    call = next(a for a, _ in world.commands.calls if a[:3] == ["gh", "pr", "comment"])
+    assert call[3] == url and call[4] == "--body-file"
+    assert Path(call[5]).name == f"{T1}-review-1.md"
+    assert "unique review words" in Path(call[5]).read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------- AC-7
+
+def run_with_review(world, text):
+    build_world(world, [(1, "ready", [], 0)])
+    pr_after_worker(world, 1)
+    world.agents.script("reviewer", AgentResult(True, text, 0.1, "success", 0))
+    world.run("REQ-007")
+    return state_of(world)
+
+
+def test_ac7_approve_after_trailing_blank_lines(world):
+    st = run_with_review(world, "fine\n  APPROVE  \n\n   \n")
+    assert st["verdict"] == "APPROVE" and st["state"] == "awaiting_merge"
+
+
+def test_ac7_approve_with_a_full_stop_is_needs_human(world):
+    st = run_with_review(world, "fine\nApprove.")
+    assert st["verdict"] == "NEEDS HUMAN" and st["state"] == "needs_human"
+
+
+def test_ac7_verdict_must_be_the_last_line(world):
+    st = run_with_review(world, "APPROVE\nbut actually no")
+    assert st["verdict"] == "NEEDS HUMAN"
+
+
+# ---------------------------------------------------------------- AC-8
+
+def test_ac8_one_cost_row_per_agent_run(world):
+    build_world(world, [(1, "ready", [], 0)])
+    pr_after_worker(world, 1)
+    world.agents.script("reviewer", review("CHANGES REQUESTED"), review("APPROVE"))
+    assert world.run("REQ-007") == 0
+    rows = [r.split(",") for r in world.cost_rows()]
+    assert [(r[2], r[3], r[4]) for r in rows] == [
+        (T1, "worker", "1"), (T1, "reviewer", "1"), (T1, "worker", "2"), (T1, "reviewer", "2")]
+    assert len(world.agents.calls) == 4
+
+
+# ---------------------------------------------------------------- AC-10
+
+def test_ac10_budget_stop_in_worker_exits_3_and_keeps_state(world):
+    build_world(world, [(1, "ready", [], 0)])
+    world.agents.script("worker", AgentResult(False, "", 0.2, "error_max_budget_usd", 1))
+    assert world.run("REQ-007") == 3
+    assert state_of(world)["state"] == "building" and state_of(world)["attempts"] == 1
+    assert len(world.cost_rows()) == 1
+    assert world.agents.of("reviewer") == []
+
+
+def test_ac10_budget_stop_in_reviewer_exits_3_and_keeps_review_state(world):
+    build_world(world, [(1, "ready", [], 0)])
+    url = pr_after_worker(world, 1)
+    world.agents.script("reviewer", AgentResult(False, "", 0.2, "error_max_budget_usd", 1))
+    assert world.run("REQ-007") == 3
+    assert state_of(world)["state"] == "review" and state_of(world)["pr_url"] == url
+    assert len(world.cost_rows()) == 2
+
+
+def test_ac10_timeout_makes_task_needs_human_and_logs_the_cap(world):
+    build_world(world, [(1, "ready", [], 0)])
+    world.agents.script("worker", AgentResult(False, "slow", 0.0, "timeout", -1))
+    assert world.run("REQ-007") == 4
+    assert state_of(world)["state"] == "needs_human"
+    row = world.cost_rows()[0].split(",")
+    assert row[5] == "1.0000" and row[7] == "timeout"
+
+
+def test_ac10_invalid_output_is_logged_at_the_cap(world):
+    build_world(world, [(1, "ready", [], 0)])
+    world.log_cost("REQ-007", 0.40, task="other")
+    world.agents.script("worker", AgentResult(False, "junk", 0.0, "invalid_output", 0))
+    assert world.run("REQ-007") == 4
+    row = world.cost_rows()[1].split(",")
+    assert row[5] == "0.6000" and row[7] == "invalid_output"
+    assert state_of(world)["state"] == "needs_human"
+
+
+def test_ac10_failed_reviewer_makes_task_needs_human(world):
+    build_world(world, [(1, "ready", [], 0)])
+    pr_after_worker(world, 1)
+    world.agents.script("reviewer", AgentResult(False, "crash", 0.0, "timeout", -1))
+    assert world.run("REQ-007") == 4
+    assert state_of(world)["state"] == "needs_human"
+
+
+# ---------------------------------------------------------------- AC-11
+
+def test_ac11_no_pr_after_worker_is_needs_human_and_text_saved(world):
+    build_world(world, [(1, "ready", [], 0)])
+    world.agents.script("worker", AgentResult(True, "I gave up", 0.1, "success", 0))
+    assert world.run("REQ-007") == 4
+    assert world.agents.of("reviewer") == []
+    assert state_of(world)["state"] == "needs_human"
+    saved = world.root / ".factory" / "REQ-007" / f"{T1}-worker-1.md"
+    assert saved.read_text(encoding="utf-8") == "I gave up"
+
+
+# ---------------------------------------------------------------- AC-12
+
+def test_ac12_attempts_continue_across_runs_and_are_saved_when_worker_starts(world):
+    build_world(world, [(1, "in-progress", [], 0)])
+    world.write_state({T1: {"attempts": 2, "state": "building", "pr_url": "", "verdict": "", "review_file": ""}})
+    seen = {}
+
+    def worker(call):
+        seen.update(state_of(world))
+        return AgentResult(False, "stop", 0.1, "error", 1)
+    world.agents.script("worker", worker)
+    world.run("REQ-007")
+    assert seen["attempts"] == 3 and seen["state"] == "building"
+    assert ",worker,3," in world.cost_rows()[0]
+    assert "attempt 3" in worker_prompts(world)[0]
+
+
+def test_ac12_missing_state_keys_get_defaults(world):
+    build_world(world, [(1, "ready", [], 0)])
+    world.write_state({T1: {"state": "building"}})
+    world.run("REQ-007")
+    assert state_of(world)["attempts"] == 1
+
+
+def test_ac12_attempts_over_max_blocks_without_a_worker(world):
+    build_world(world, [(1, "ready", [], 0)])
+    world.write_state({T1: {"attempts": 3, "state": "building"}})
+    assert world.run("REQ-007") == 4
+    assert world.agents.calls == [] and state_of(world)["state"] == "blocked"
+
+
+# ---------------------------------------------------------------- AC-20
+
+def test_ac20_review_state_with_open_pr_runs_only_the_reviewer(world):
+    build_world(world, [(1, "in-progress", [], 1)])
+    world.write_state({T1: {"attempts": 1, "state": "review", "pr_url": "U", "verdict": "", "review_file": ""}})
+    world.commands.on("gh pr list --head req-007/req-007-t1", done(stdout='[{"url": "https://github.com/x/y/pull/1"}]'))
+    world.agents.script("reviewer", review("APPROVE"))
+    assert world.run("REQ-007") == 0
+    assert world.agents.of("worker") == [] and len(world.agents.of("reviewer")) == 1
+    assert ",reviewer,1," in world.cost_rows()[0]
+
+
+def test_ac20_review_state_without_open_pr_is_needs_human(world):
+    build_world(world, [(1, "in-progress", [], 1)])
+    world.write_state({T1: {"attempts": 1, "state": "review", "pr_url": "U"}})
+    assert world.run("REQ-007") == 4
+    assert world.agents.calls == [] and state_of(world)["state"] == "needs_human"
+
+
+def test_ac20_building_state_builds_next_attempt_and_gives_open_pr(world):
+    build_world(world, [(1, "in-progress", [], 1)])
+    world.write_state({T1: {"attempts": 1, "state": "building", "pr_url": "", "verdict": "", "review_file": ""}})
+    world.commands.on("gh pr list --head req-007/req-007-t1", done(stdout='[{"url": "https://github.com/x/y/pull/1"}]'))
+    world.agents.script("reviewer", review("APPROVE"))
+    world.run("REQ-007")
+    prompt = worker_prompts(world)[0]
+    assert "attempt 2" in prompt and "https://github.com/x/y/pull/1" in prompt and "Rework mode" in prompt
+    assert ",worker,2," in world.cost_rows()[0]
+
+
+# ---------------------------------------------------------------- AC-21
+
+def test_ac21_needs_human_task_does_not_stop_independent_task(world):
+    build_world(world, [(1, "ready", [], 0), (2, "ready", [], 0)])
+    pr_after_worker(world, 1)
+    pr_after_worker(world, 2)
+    world.agents.script("reviewer", review("NEEDS HUMAN"), review("APPROVE"))
+    assert world.run("REQ-007") == 4
+    assert len(world.agents.of("worker")) == 2
+    assert state_of(world, T1)["state"] == "needs_human" and state_of(world, T2)["state"] == "awaiting_merge"
+
+
+def test_ac21_dependent_of_blocked_task_waits(world):
+    build_world(world, [(1, "blocked", [], 3), (2, "ready", [T1], 0)])
+    assert world.run("REQ-007") == 4
+    assert world.agents.calls == []
+
+
+# ---------------------------------------------------------------- AC-22
+
+def test_ac22_closed_pr_becomes_needs_human(world, capsys):
+    build_world(world, [(1, "review", [], 1)])
+    world.write_state({T1: {"attempts": 1, "state": "awaiting_merge", "pr_url": "U1", "verdict": "APPROVE",
+                            "review_file": ""}})
+    world.commands.on("gh pr view", done(stdout='{"state": "CLOSED"}'))
+    assert world.run("REQ-007") == 4
+    assert state_of(world)["state"] == "needs_human"
+    assert world.agents.calls == []
+    assert f"{T1} needs_human U1" in capsys.readouterr().out
+
+
+def test_ac22_merged_task_counts_as_done_and_exit_is_0(world, capsys):
+    build_world(world, [(1, "review", [], 1)])
+    world.write_state({T1: {"attempts": 1, "state": "awaiting_merge", "pr_url": "U1"}})
+    world.commands.on("gh pr view", done(stdout='{"state": "MERGED"}'))
+    assert world.run("REQ-007") == 0
+    assert f"{T1} done U1" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- AC-25
+
+def test_ac25_no_budget_leaves_state_file_unchanged(world):
+    build_world(world, [(1, "in-progress", [], 2)])
+    entry = {"attempts": 2, "state": "building", "pr_url": "", "verdict": "", "review_file": ""}
+    world.write_state({T1: entry})
+    before = world.state_file().read_text(encoding="utf-8")
+    world.log_cost("REQ-007", 0.90, task="other")
+    assert world.run("REQ-007") == 3
+    assert world.state_file().read_text(encoding="utf-8") == before
+    assert world.agents.calls == []
+
+
+def test_ac25_no_budget_for_reviewer_keeps_building_state_file(world):
+    build_world(world, [(1, "ready", [], 0)])
+    pr_after_worker(world, 1)
+    world.agents.script("worker", lambda call: (world.log_cost("REQ-007", 0.90, task="other"),
+                                                AgentResult(True, "ok", 0.0, "success", 0))[1])
+    assert world.run("REQ-007") == 3
+    assert state_of(world)["state"] == "building"
+    assert world.agents.of("reviewer") == []
+
+
+def test_ac25_damaged_cost_log_mid_run_exits_2(world):
+    build_world(world, [(1, "ready", [], 0)])
+    pr_after_worker(world, 1)
+
+    def worker(call):
+        world.cost_log.parent.mkdir(exist_ok=True)
+        world.cost_log.write_text("garbage,row\n", encoding="utf-8")
+        return AgentResult(True, "ok", 0.0, "success", 0)
+    world.agents.script("worker", worker)
+    assert world.run("REQ-007") == 2
+    assert world.agents.of("reviewer") == []
+
+
+# ---------------------------------------------------------------- AC-26
+
+def test_ac26_changes_requested_then_budget_stop_reworks_next_run(world):
+    build_world(world, [(1, "ready", [], 0)])
+    pr_after_worker(world, 1)
+    world.agents.script("reviewer", review("CHANGES REQUESTED", "please fix X"))
+    world.agents.script("worker", AgentResult(True, "ok", 0.10, "success", 0),
+                        AgentResult(False, "", 0.2, "error_max_budget_usd", 1))
+    assert world.run("REQ-007") == 3
+    st = state_of(world)
+    assert st["state"] == "building" and st["attempts"] == 2
+    world.agents.script("reviewer", review("APPROVE"))
+    assert world.run("REQ-007") == 0
+    assert len(world.agents.of("worker")) == 3 and len(world.agents.of("reviewer")) == 2
+    third = worker_prompts(world)[2]
+    assert "Rework mode" in third and "please fix X" in third and "attempt 3" in third
+
+
+def test_ac26_changes_requested_state_is_building_before_next_worker_starts(world):
+    build_world(world, [(1, "ready", [], 0)])
+    pr_after_worker(world, 1)
+    world.agents.script("reviewer", review("CHANGES REQUESTED"))
+    seen = []
+    world.agents.script("worker", AgentResult(True, "ok", 0.1, "success", 0),
+                        lambda call: (seen.append(state_of(world)["state"]), AgentResult(False, "", 0, "error", 1))[1])
+    world.run("REQ-007")
+    assert seen == ["building"]
+
+
+# ---------------------------------------------------------------- AC-27
+
+def test_ac27_building_with_open_pr_and_no_review_says_so(world):
+    build_world(world, [(1, "in-progress", [], 1)])
+    world.write_state({T1: {"attempts": 1, "state": "building", "pr_url": "", "verdict": "", "review_file": ""}})
+    world.commands.on("gh pr list --head req-007/req-007-t1", done(stdout='[{"url": "https://github.com/x/y/pull/1"}]'))
+    world.run("REQ-007")
+    prompt = worker_prompts(world)[0]
+    assert "https://github.com/x/y/pull/1" in prompt and "No review exists yet" in prompt
+
+
+def test_ac27_missing_review_file_says_no_review(world):
+    build_world(world, [(1, "in-progress", [], 1)])
+    world.write_state({T1: {"attempts": 1, "state": "building", "review_file": ".factory/REQ-007/gone.md"}})
+    world.commands.on("gh pr list --head req-007/req-007-t1", done(stdout='[{"url": "U"}]'))
+    world.run("REQ-007")
+    assert "No review exists yet" in worker_prompts(world)[0]
+
+
+def test_ac27_without_open_pr_prompt_is_not_rework(world):
+    build_world(world, [(1, "ready", [], 0)])
+    world.run("REQ-007")
+    assert "Rework mode" not in worker_prompts(world)[0]
+    assert "req-007/req-007-t1" in worker_prompts(world)[0]
+
+
+# ---------------------------------------------------------------- AC-28
+
+def test_ac28_state_building_beats_blocked_task_file(world):
+    build_world(world, [(1, "blocked", [], 3)])
+    world.write_state({T1: {"attempts": 1, "state": "building"}})
+    world.run("REQ-007")
+    assert ",worker,2," in world.cost_rows()[0]
+
+
+def test_ac28_blocked_task_file_without_state_entry_exits_4(world, capsys):
+    build_world(world, [(1, "blocked", [], 3)])
+    assert world.run("REQ-007") == 4
+    assert world.agents.calls == []
+    assert f"{T1} blocked" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- dry run with tasks
+
+def test_ac14_dry_run_with_tasks_prints_next_build_step(world, capsys):
+    build_world(world, [(1, "ready", [], 0)])
+    world.write_state({T1: {"attempts": 2, "state": "building"}})
+    before = world.files()
+    assert world.run("REQ-007", "--dry-run") == 0
+    assert world.commands.calls == [] and world.agents.calls == [] and world.files() == before
+    out = capsys.readouterr().out
+    assert f"run the worker on {T1} as attempt 3" in out
+    assert "dry run: GitHub and origin/main were not checked" in out
