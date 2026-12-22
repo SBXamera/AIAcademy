@@ -1093,3 +1093,26 @@ def test_ac14_ac29_dry_run_saved_review_matches_the_real_run(world, capsys, file
     assert world.run("REQ-007", "--dry-run") == 0
     assert expected in capsys.readouterr().out
     assert world.commands.calls == [] and world.agents.calls == [] and world.files() == before
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _flat(rel: str) -> str:
+    return " ".join((REPO_ROOT / rel).read_text(encoding="utf-8").split())
+
+
+def test_ac15_gitignore_has_factory_folder():
+    lines = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert ".factory/" in [line.strip() for line in lines]
+
+
+def test_ac16_worker_and_claude_md_text():
+    worker = _flat(".claude/agents/worker.md")
+    for needle in ("rework mode", "the branch named in the prompt",
+                   "the attempt number given in the prompt", "git show origin/main:"):
+        assert needle in worker
+    assert "increment" not in worker
+    assert "budget.max_attempts" not in worker
+    assert ("except to rework your own open PR when the prompt gives you its review"
+            in _flat("CLAUDE.md"))

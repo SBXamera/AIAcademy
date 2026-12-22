@@ -22,7 +22,7 @@ spec's `status: blocked`, say so in your final message, and stop.
 ## Working on a task
 
 - One task = one branch `req-<NNN>/<short-slug>` = one git worktree = one PR.
-- Branch from a freshly fetched `main`. Never reuse an old branch.
+- Branch from a freshly fetched `main`. Never reuse an old branch, except to rework your own open PR when the prompt gives you its review.
 - Change only files listed in the task's `owns`. If you need another file, stop
   and add an open question.
 - Run the spec's `verify` command before every commit. Don't commit while it fails.
