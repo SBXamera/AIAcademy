@@ -180,6 +180,10 @@ and return scripted results, so no real git, GitHub CLI or Claude command runs.
 - Must work on Linux. The verify command is also run on Windows during development.
 - Tests never start the real Claude CLI, the real GitHub CLI or real `git`,
   and never reach the network.
+- On Windows, the default command `claude` only finds a `claude.exe` on PATH:
+  starting a process ignores `.cmd` files, so a CLI installed as `claude.cmd`
+  (for example through npm) needs `FACTORY_CLAUDE` set to its full path
+  (REQ-006, found in the review of PR #19).
 
 ## Decisions
 - 2026-12-21: Spec approval and merging stay with a person; a later spec can

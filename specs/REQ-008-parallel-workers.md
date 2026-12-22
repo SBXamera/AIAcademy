@@ -72,3 +72,7 @@ Every AC gets at least one test named `test_ac<N>_...`.
 - How do queue entries map to REQ-007's state file, and who releases a claim
   when a task goes to rework?
 - Do reviewers also run in parallel, or one at a time?
+- `append_cost` (REQ-006) checks whether `logs/costs.csv` exists and then
+  appends, so two workers starting at the same time could both write the
+  header, and `spent_usd` would then raise `ValueError`. Who writes the cost
+  log when workers run in parallel? (found in the review of PR #19)
