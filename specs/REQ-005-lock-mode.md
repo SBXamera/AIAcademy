@@ -1,7 +1,7 @@
 ---
 id: REQ-005
 title: The release lock can be read and broken by releasers running as other users
-status: approved
+status: in-progress
 approved_by: Sam
 priority: low
 depends_on: [REQ-003]
