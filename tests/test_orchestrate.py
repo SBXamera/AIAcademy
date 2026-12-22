@@ -590,6 +590,12 @@ def test_ac7_approve_with_a_full_stop_is_needs_human(world):
     assert st["verdict"] == "NEEDS HUMAN" and st["state"] == "needs_human"
 
 
+@pytest.mark.parametrize("text", ["fine\nAPPROVE.", "fine\nNOT APPROVE", "fine\nI APPROVE", "fine\nCHANGES REQUESTED!"])
+def test_ac7_near_miss_last_lines_are_needs_human(world, text):
+    st = run_with_review(world, text)
+    assert st["verdict"] == "NEEDS HUMAN" and st["state"] == "needs_human"
+
+
 def test_ac7_verdict_must_be_the_last_line(world):
     st = run_with_review(world, "APPROVE\nbut actually no")
     assert st["verdict"] == "NEEDS HUMAN"
@@ -630,9 +636,11 @@ def test_ac10_budget_stop_in_reviewer_exits_3_and_keeps_review_state(world):
 
 def test_ac10_timeout_makes_task_needs_human_and_logs_the_cap(world):
     build_world(world, [(1, "ready", [], 0)])
+    pr_after_worker(world, 1)  # a PR exists, so only the failed worker explains needs_human
     world.agents.script("worker", AgentResult(False, "slow", 0.0, "timeout", -1))
     assert world.run("REQ-007") == 4
     assert state_of(world)["state"] == "needs_human"
+    assert world.agents.of("reviewer") == []
     row = world.cost_rows()[0].split(",")
     assert row[5] == "1.0000" and row[7] == "timeout"
 
@@ -640,8 +648,10 @@ def test_ac10_timeout_makes_task_needs_human_and_logs_the_cap(world):
 def test_ac10_invalid_output_is_logged_at_the_cap(world):
     build_world(world, [(1, "ready", [], 0)])
     world.log_cost("REQ-007", 0.40, task="other")
+    pr_after_worker(world, 1)
     world.agents.script("worker", AgentResult(False, "junk", 0.0, "invalid_output", 0))
     assert world.run("REQ-007") == 4
+    assert world.agents.of("reviewer") == []
     row = world.cost_rows()[1].split(",")
     assert row[5] == "0.6000" and row[7] == "invalid_output"
     assert state_of(world)["state"] == "needs_human"
@@ -650,9 +660,10 @@ def test_ac10_invalid_output_is_logged_at_the_cap(world):
 def test_ac10_failed_reviewer_makes_task_needs_human(world):
     build_world(world, [(1, "ready", [], 0)])
     pr_after_worker(world, 1)
-    world.agents.script("reviewer", AgentResult(False, "crash", 0.0, "timeout", -1))
-    assert world.run("REQ-007") == 4
-    assert state_of(world)["state"] == "needs_human"
+    world.agents.script("reviewer", AgentResult(False, "crash\nAPPROVE", 0.0, "timeout", -1))
+    assert world.run("REQ-007") == 4  # the text would approve; the failed run must not count
+    assert state_of(world)["state"] == "needs_human" and state_of(world)["verdict"] == ""
+    assert not any(n.startswith("gh pr comment") for n in world.commands.names())
 
 
 # ---------------------------------------------------------------- AC-11
@@ -821,6 +832,33 @@ def test_ac26_changes_requested_then_budget_stop_reworks_next_run(world):
     assert "Rework mode" in third and "please fix X" in third and "attempt 3" in third
 
 
+def test_ac26_changes_requested_is_saved_as_building_when_the_run_stops_right_after(world):
+    build_world(world, [(1, "ready", [], 0)])
+    pr_after_worker(world, 1)
+    world.agents.script("reviewer", lambda call: (world.log_cost("REQ-007", 0.80, task="other"),
+                                                  review("CHANGES REQUESTED"))[1])
+    assert world.run("REQ-007") == 3  # the budget is gone before the next worker
+    assert len(world.agents.of("worker")) == 1
+    assert state_of(world)["state"] == "building" and state_of(world)["verdict"] == "CHANGES REQUESTED"
+
+
+def test_ac26_changes_requested_is_saved_as_building_when_gh_pr_list_fails_next(world):
+    build_world(world, [(1, "ready", [], 0)])
+    url = pr_after_worker(world, 1)
+    calls = []
+
+    def listing(args, cwd):
+        calls.append(1)
+        if len(calls) <= 2:  # before the worker, after the worker
+            return done(args, json.dumps([{"url": url}]) if len(calls) == 2 else "[]")
+        return done(args, rc=1, stderr="network down")
+    world.commands.on("gh pr list --head req-007/req-007-t1", listing)
+    world.agents.script("reviewer", review("CHANGES REQUESTED"))
+    assert world.run("REQ-007") == 4
+    assert len(world.agents.of("worker")) == 1
+    assert state_of(world)["state"] == "building"
+
+
 def test_ac26_changes_requested_state_is_building_before_next_worker_starts(world):
     build_world(world, [(1, "ready", [], 0)])
     pr_after_worker(world, 1)
@@ -849,6 +887,22 @@ def test_ac27_missing_review_file_says_no_review(world):
     world.commands.on("gh pr list --head req-007/req-007-t1", done(stdout='[{"url": "U"}]'))
     world.run("REQ-007")
     assert "No review exists yet" in worker_prompts(world)[0]
+
+
+def test_ac7_ac27_worker_prompt_names_origin_main_and_the_spec(world):
+    build_world(world, [(1, "ready", [], 0)])
+    world.run("REQ-007")
+    prompt = worker_prompts(world)[0]
+    assert "origin/main" in prompt and "git show origin/main:" in prompt
+    assert "specs/REQ-007-thing.md" in prompt and f"tasks/{T1}.md" in prompt
+
+
+def test_ac7_reviewer_prompt_has_pr_task_and_spec(world):
+    build_world(world, [(1, "ready", [], 0)])
+    url = pr_after_worker(world, 1)
+    world.run("REQ-007")
+    prompt = world.agents.of("reviewer")[0]["prompt"]
+    assert url in prompt and f"tasks/{T1}.md" in prompt and "specs/REQ-007-thing.md" in prompt
 
 
 def test_ac27_without_open_pr_prompt_is_not_rework(world):
@@ -885,3 +939,157 @@ def test_ac14_dry_run_with_tasks_prints_next_build_step(world, capsys):
     out = capsys.readouterr().out
     assert f"run the worker on {T1} as attempt 3" in out
     assert "dry run: GitHub and origin/main were not checked" in out
+
+
+def test_ac18_dry_run_non_integer_attempts_exits_2(world, capsys):
+    build_world(world, [(1, "ready", [], 0)])
+    world.write_state({T1: {"attempts": "two", "state": "building"}})
+    assert world.run("REQ-007", "--dry-run") == 2
+    assert world.commands.calls == [] and world.agents.calls == []
+    assert "attempts" in capsys.readouterr().err
+
+
+def test_ac18_real_run_non_integer_attempts_exits_2(world):
+    build_world(world, [(1, "ready", [], 0)])
+    world.write_state({T1: {"attempts": "two", "state": "building"}})
+    assert world.run("REQ-007") == 2
+    assert world.agents.calls == []
+
+
+@pytest.mark.parametrize("flags", [(), ("--dry-run",)])
+def test_ac18_unknown_state_exits_2_and_starts_no_agent(world, flags, capsys):
+    build_world(world, [(1, "ready", [], 0)])
+    world.write_state({T1: {"attempts": 0, "state": "awaiting-merge"}})
+    assert world.run("REQ-007", *flags) == 2
+    assert world.agents.calls == []
+    assert not any(n.startswith("gh ") for n in world.commands.names())
+    assert "awaiting-merge" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- AC-29
+
+def saved_review(world, verdict="CHANGES REQUESTED", text="saved words", attempt=1, state="review"):
+    name = f".factory/REQ-007/{T1}-review-{attempt}.md"
+    (world.root / name).parent.mkdir(parents=True, exist_ok=True)
+    (world.root / name).write_text(f"{text}\n\n{verdict}\n", encoding="utf-8")
+    world.write_state({T1: {"attempts": attempt, "state": state, "pr_url": "U", "verdict": verdict,
+                            "review_file": name}})
+    world.commands.on("gh pr list --head req-007/req-007-t1",
+                      done(stdout='[{"url": "https://github.com/x/y/pull/1"}]'))
+    return name
+
+
+def comments(world):
+    return [a for a, _ in world.commands.calls if a[:3] == ["gh", "pr", "comment"]]
+
+
+def test_ac29_saved_changes_requested_is_posted_without_a_reviewer_then_next_attempt(world):
+    build_world(world, [(1, "in-progress", [], 1)])
+    name = saved_review(world)
+    world.agents.script("reviewer", review("APPROVE"))
+    seen = {}
+
+    def worker(call):
+        seen["comments_before_worker"] = len(comments(world))
+        return AgentResult(True, "done", 0.10, "success", 0)
+    world.agents.script("worker", worker)
+    assert world.run("REQ-007") == 0
+    assert seen["comments_before_worker"] == 1  # the saved review was posted before the worker started
+    posted = comments(world)
+    assert len(posted) == 2  # the saved review, then the review of attempt 2
+    assert posted[0][3] == "https://github.com/x/y/pull/1"
+    assert Path(posted[0][5]) == world.root / name
+    assert "saved words" in Path(posted[0][5]).read_text(encoding="utf-8")
+    assert len(world.agents.of("worker")) == 1 and "attempt 2" in worker_prompts(world)[0]
+    assert "saved words" in worker_prompts(world)[0]
+    assert len(world.agents.of("reviewer")) == 1  # only the review of attempt 2
+    assert state_of(world)["state"] == "awaiting_merge"
+
+
+def test_ac29_saved_changes_requested_with_no_budget_for_a_worker_leaves_building(world):
+    build_world(world, [(1, "in-progress", [], 1)])
+    saved_review(world)
+    world.log_cost("REQ-007", 0.90, task="other")
+    assert world.run("REQ-007") == 3
+    assert world.agents.calls == [] and len(comments(world)) == 1
+    assert state_of(world)["state"] == "building"
+
+
+def test_ac29_empty_verdict_runs_the_reviewer(world):
+    build_world(world, [(1, "in-progress", [], 1)])
+    saved_review(world, verdict="")
+    world.agents.script("reviewer", review("APPROVE"))
+    assert world.run("REQ-007") == 0
+    assert len(world.agents.of("reviewer")) == 1 and world.agents.of("worker") == []
+
+
+def test_ac29_verdict_set_but_review_file_missing_runs_the_reviewer(world):
+    build_world(world, [(1, "in-progress", [], 1)])
+    name = saved_review(world)
+    (world.root / name).unlink()
+    seen = {}
+
+    def reviewer(call):
+        seen["comments_before"] = len(comments(world))
+        seen["attempts_before"] = state_of(world)["attempts"]
+        return review("APPROVE")
+    world.agents.script("reviewer", reviewer)
+    assert world.run("REQ-007") == 0
+    assert seen == {"comments_before": 0, "attempts_before": 1}  # nothing posted, no new attempt
+    assert len(world.agents.of("reviewer")) == 1 and world.agents.of("worker") == []
+    assert len(comments(world)) == 1  # only the new review
+    assert state_of(world)["attempts"] == 1
+
+
+@pytest.mark.parametrize("verdict,expected", [("APPROVE", "awaiting_merge"), ("NEEDS HUMAN", "needs_human")])
+def test_ac29_saved_approve_and_needs_human_are_posted_and_acted_on(world, verdict, expected):
+    build_world(world, [(1, "in-progress", [], 1)])
+    saved_review(world, verdict=verdict)
+    world.run("REQ-007")
+    assert world.agents.calls == [] and len(comments(world)) == 1
+    assert state_of(world)["state"] == expected
+
+
+def test_ac29_failed_post_keeps_review_state_and_next_run_reuses_the_saved_review(world):
+    build_world(world, [(1, "ready", [], 0)])
+    pr_after_worker(world, 1)
+    world.agents.script("reviewer", review("APPROVE", "first words"))
+    world.commands.on("gh pr comment", done(rc=1, stderr="rate limit"))
+    assert world.run("REQ-007") == 4
+    st = state_of(world)
+    assert st["state"] == "review" and st["verdict"] == "APPROVE"
+    assert "first words" in (world.root / st["review_file"]).read_text(encoding="utf-8")
+    world.commands.on("gh pr comment", done())
+    assert world.run("REQ-007") == 0
+    assert len(world.agents.of("reviewer")) == 1 and len(world.agents.of("worker")) == 1
+    assert state_of(world)["state"] == "awaiting_merge"
+    world.commands.on("gh pr view", done(stdout='{"state": "OPEN"}'))
+    assert world.run("REQ-007") == 0
+    assert len(comments(world)) == 2  # one failed, one posted; none after the move on
+
+
+def test_ac29_an_old_verdict_is_not_reused_for_a_new_attempt(world):
+    build_world(world, [(1, "ready", [], 0)])
+    pr_after_worker(world, 1)
+    world.agents.script("reviewer", review("CHANGES REQUESTED", "old words"),
+                        AgentResult(False, "", 0.2, "error_max_budget_usd", 1))
+    assert world.run("REQ-007") == 3  # the second reviewer stops on its budget
+    assert state_of(world)["state"] == "review" and state_of(world)["verdict"] == ""
+    world.agents.script("reviewer", review("APPROVE"))
+    assert world.run("REQ-007") == 0
+    assert len(comments(world)) == 2 and len(world.agents.of("reviewer")) == 3
+
+
+@pytest.mark.parametrize("file_exists,expected", [
+    (True, "post the saved review of REQ-007-T1"),
+    (False, "run the reviewer on REQ-007-T1"),
+])
+def test_ac14_ac29_dry_run_saved_review_matches_the_real_run(world, capsys, file_exists, expected):
+    build_world(world, [(1, "in-progress", [], 1)])
+    name = saved_review(world)
+    if not file_exists:
+        (world.root / name).unlink()
+    before = world.files()
+    assert world.run("REQ-007", "--dry-run") == 0
+    assert expected in capsys.readouterr().out
+    assert world.commands.calls == [] and world.agents.calls == [] and world.files() == before

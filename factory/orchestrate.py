@@ -170,7 +170,17 @@ def load_state(root: Path, spec_id: str) -> dict:
         raise fail(f"cannot read {path}: {e}", 2) from None
     if not ok:
         raise fail(f"{path}: expected {{\"tasks\": {{<task-id>: {{...}}}}}}", 2)
+    for task_id, entry in state["tasks"].items():
+        if entry.get("state", "") not in ("",) + TASK_STATES:
+            raise fail(f"{path}: unknown state {entry['state']!r} for {task_id}; "
+                       f"expected one of {', '.join(TASK_STATES)}", 2)
     return state
+
+
+def check_attempts(path: Path, task_id: str, entry: dict) -> None:
+    attempts = entry.get("attempts", 0)
+    if isinstance(attempts, bool) or not isinstance(attempts, int):
+        raise fail(f"{path}: attempts of {task_id} must be a whole number", 2)
 
 
 def read_spent(cost_log: Path, spec_id: str) -> float:
@@ -238,13 +248,6 @@ def plan(ctx: Context) -> None:
 
 # ------------------------------------------------------------------ building
 
-def print_summary(ctx: Context) -> None:
-    for t in ctx.tasks:
-        entry = ctx.state["tasks"].get(t.id, {})
-        state = "done" if t.status == "done" else entry.get("state", t.status)
-        print(f"{t.id} {state} {entry.get('pr_url', '')}".rstrip())
-
-
 VERDICTS = ("APPROVE", "CHANGES REQUESTED", "NEEDS HUMAN")
 
 
@@ -258,8 +261,7 @@ def entry_of(ctx: Context, task_id: str) -> dict:
     entry = ctx.state["tasks"].setdefault(task_id, {})
     for key, default in (("attempts", 0), ("state", ""), ("pr_url", ""), ("verdict", ""), ("review_file", "")):
         entry.setdefault(key, default)
-    if isinstance(entry["attempts"], bool) or not isinstance(entry["attempts"], int):
-        raise fail(f"{ctx.state_path}: attempts of {task_id} must be a whole number", 2)
+    check_attempts(ctx.state_path, task_id, entry)
     return entry
 
 
@@ -346,6 +348,12 @@ def worker_prompt(ctx: Context, t: TaskFile, entry: dict, branch: str, attempt: 
     return "\n".join(lines)
 
 
+def has_saved_review(root: Path, entry: dict) -> bool:
+    """True when a review was saved with a verdict: it can be posted without a reviewer run."""
+    rf = entry.get("review_file")
+    return bool(entry.get("verdict") in VERDICTS and rf and (root / rf).is_file())
+
+
 def build_task(ctx: Context, t: TaskFile, merged: set[str]) -> None:
     """Step 6 for one task: worker, reviewer, rework, until it reaches a gate."""
     branch = f"req-{ctx.nnn}/{t.id.lower()}"
@@ -356,6 +364,18 @@ def build_task(ctx: Context, t: TaskFile, merged: set[str]) -> None:
         entry["state"] = state
         ctx.save_state()
 
+    def post_and_act(pr_url: str, review_file: str, verdict: str) -> bool:
+        """Post the saved review, then act on its verdict. True: this task is finished for now."""
+        check([gh(), "pr", "comment", pr_url, "--body-file", str(ctx.root / review_file)], ctx.root)
+        if verdict == "APPROVE":
+            stop_with("awaiting_merge")
+            return True
+        if verdict == "NEEDS HUMAN":
+            stop_with("needs_human")
+            return True
+        stop_with("building")  # CHANGES REQUESTED: rework next, even if the run stops now
+        return False
+
     while True:
         urls = open_prs(ctx, branch)
         if entry["state"] == "review":
@@ -364,6 +384,13 @@ def build_task(ctx: Context, t: TaskFile, merged: set[str]) -> None:
                 return stop_with("needs_human")
             attempt = entry["attempts"]
             pr_url = urls[0]
+            if has_saved_review(ctx.root, entry):
+                # A run stopped after saving the review but before posting it.
+                if post_and_act(pr_url, entry["review_file"], entry["verdict"]):
+                    return
+                if entry["state"] == "review":  # cannot happen; never loop on the same review
+                    return stop_with("needs_human")
+                continue
         else:
             attempt = entry["attempts"] + 1
             if attempt > max_attempts:
@@ -388,7 +415,7 @@ def build_task(ctx: Context, t: TaskFile, merged: set[str]) -> None:
             pr_url = urls[0]
 
         cap = budget_cap(ctx)
-        entry["state"], entry["pr_url"] = "review", pr_url
+        entry["state"], entry["pr_url"], entry["verdict"] = "review", pr_url, ""
         ctx.save_state()
         prompt = (f"Review the pull request {pr_url}. The task file is tasks/{t.id}.md "
                   f"and the spec file is {ctx.spec_path}.")
@@ -400,12 +427,8 @@ def build_task(ctx: Context, t: TaskFile, merged: set[str]) -> None:
         verdict = verdict_of(result.text)
         entry["review_file"], entry["verdict"] = review_file, verdict
         ctx.save_state()
-        check([gh(), "pr", "comment", pr_url, "--body-file", str(ctx.root / review_file)], ctx.root)
-        if verdict == "APPROVE":
-            return stop_with("awaiting_merge")
-        if verdict == "NEEDS HUMAN":
-            return stop_with("needs_human")
-        stop_with("building")  # CHANGES REQUESTED: rework next, even if the run stops now
+        if post_and_act(pr_url, review_file, verdict):
+            return
 
 
 def print_summary(ctx: Context, merged: set[str]) -> int:
@@ -440,14 +463,18 @@ def build_tasks(ctx: Context) -> int:
 
 # ------------------------------------------------------------------ run
 
-def next_step(tasks: list[TaskFile], state: dict, max_attempts: int) -> str:
+def next_step(tasks: list[TaskFile], state: dict, max_attempts: int, path: Path) -> str:
+    root = path.parent.parent
     """For --dry-run: the next build step from local files only."""
     entries = state["tasks"]
     cls = {t.id: task_class(t, entries.get(t.id, {}), set()) for t in tasks}
     for t in tasks:
         if cls[t.id] == "buildable" and all(cls.get(d) == "done" for d in t.depends_on):
             e = entries.get(t.id, {})
+            check_attempts(path, t.id, e)
             if e.get("state") == "review":
+                if has_saved_review(root, e):
+                    return f"post the saved review of {t.id} and act on its verdict (if its PR is open)"
                 return f"run the reviewer on {t.id} (if its PR is open)"
             attempt = e.get("attempts", 0) + 1
             if attempt > max_attempts:
@@ -459,10 +486,11 @@ def next_step(tasks: list[TaskFile], state: dict, max_attempts: int) -> str:
 def dry_run(root: Path, spec_id: str) -> int:
     spec, _ = load_spec(root, spec_id)
     tasks = load_tasks(root, spec_id)
-    load_state(root, spec_id)
+    state = load_state(root, spec_id)
     spent = read_spent(root / "logs" / "costs.csv", spec_id)
     left = remaining_usd(spec.max_usd, spent)
-    step = (next_step(tasks, load_state(root, spec_id), spec.max_attempts)
+    step = (next_step(tasks, state, spec.max_attempts,
+                      root / ".factory" / f"{spec_id}.json")
             if tasks else "run the planner and open a plan PR")
     print(f"next step: {step}")
     print(f"remaining budget: {left} USD")
