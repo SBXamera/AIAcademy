@@ -1,8 +1,8 @@
 ---
 id: REQ-005
 title: The release lock can be read and broken by releasers running as other users
-status: draft
-approved_by:
+status: approved
+approved_by: Sam
 priority: low
 depends_on: [REQ-003]
 owns:
@@ -62,9 +62,9 @@ Every AC gets at least one test named `test_ac<N>_...`.
   REQ-003's claim tests aren't affected.
 
 ## Decisions
-- 2026-12-21: Proposed: give the lock mode `0o644`, the same fix REQ-003 made
+- 2026-12-22: Give the lock mode `0o644`, the same fix REQ-003 made
   for claims, and keep REQ-003's "unreadable means fresh" rule. Breaking a
   lock that can't be read would need file times, which REQ-001 ruled out.
-  (Claude, for Sam to decide)
+  (Sam)
 
 ## Open questions
