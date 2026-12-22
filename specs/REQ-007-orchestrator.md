@@ -135,9 +135,13 @@ What one run does (it works until it reaches a gate, then exits):
    approved isn't merged. A `blocked` or `needs_human` task doesn't stop the
    others.
 6. Building a task:
-   - State `review` with an open PR on the task's branch: only the reviewer
-     runs (a run that stopped between worker and reviewer). State `review`
-     without an open PR: `needs_human`.
+   - State `review` with an open PR on the task's branch and a saved review
+     (`verdict` set and `review_file` exists): no agent runs; the saved
+     review is posted with `gh pr comment` and its verdict is acted on (a run
+     that stopped after saving the review but before posting it). State
+     `review` with an open PR and no saved review: only the reviewer runs (a
+     run that stopped between worker and reviewer). State `review` without an
+     open PR: `needs_human`.
    - Otherwise attempt = `attempts` + 1. If attempt > `max_attempts`: state
      `blocked`, go on. Else do the budget check (step 7); only if the worker
      is going to start, write `attempts` = attempt and state `building` to
@@ -298,6 +302,10 @@ The fake for `git worktree add --detach` fills the folder from a test fixture.
   state file entry says `building` with `attempts: 1` is built as attempt 2.
   The same task with no state file entry counts as `blocked`, and the run
   exits 4.
+- AC-29: A task in state `review` with an open PR, `verdict: "CHANGES
+  REQUESTED"` and an existing `review_file`: no reviewer runs, the saved file
+  is posted with `gh pr comment`, and the task goes on to its next attempt.
+  With `verdict: ""`, the reviewer runs.
 
 ## Constraints
 - Python 3.11. Code in `factory/` uses the standard library only. Tests use pytest.
@@ -351,5 +359,8 @@ The fake for `git worktree add --detach` fills the folder from a test fixture.
   whitespace collapsed, so files keep their usual line wrapping; a person's
   `building` in the state file wins over a task file that says `blocked`.
   (Sam, readiness check)
+- 2026-12-22: If posting a saved review fails, the next run posts the saved
+  review and acts on its verdict instead of paying for a new review. Found in
+  the review of PR #25. (Sam)
 
 ## Open questions
