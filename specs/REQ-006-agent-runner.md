@@ -1,7 +1,7 @@
 ---
 id: REQ-006
 title: One agent runs headless with a spending cap, and its cost is logged per task
-status: approved
+status: in-progress
 approved_by: Sam
 priority: high
 depends_on: []
