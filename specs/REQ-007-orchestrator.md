@@ -1,7 +1,7 @@
 ---
 id: REQ-007
 title: An orchestrator runs one spec's tasks one at a time, from plan to pull requests awaiting merge
-status: approved
+status: in-progress
 approved_by: Sam
 priority: high
 depends_on: [REQ-004, REQ-006]
