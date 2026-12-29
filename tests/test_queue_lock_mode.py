@@ -32,16 +32,28 @@ def test_ac1_lock_is_group_and_other_readable(tmp_path, monkeypatch):
             assert resume.wait(10)
         return real_read(self, *a, **k)
 
+    errors = []   # an exception in the thread is invisible to pytest unless recorded
+
+    def run():
+        try:
+            release_stale(tmp_path, now=NOW)
+        except BaseException as e:
+            errors.append(e)
+            paused.set()   # don't leave the main thread waiting for a pause that never comes
+
     monkeypatch.setattr(Path, "read_text", fake_read)
-    t = threading.Thread(target=release_stale, args=(tmp_path,), kwargs={"now": NOW})
+    t = threading.Thread(target=run)
     t.start()
     try:
-        assert paused.wait(10)
+        assert paused.wait(10), "release_stale never read a claim"
+        assert not errors, f"release_stale failed before the pause: {errors[0]!r}"
         mode = stat.S_IMODE(os.stat(tmp_path / ".release.lock").st_mode)
         assert mode & 0o044 == 0o044
     finally:
         resume.set()
         t.join(10)
+    assert not t.is_alive(), "release_stale did not finish after resuming"
+    assert not errors, f"release_stale failed: {errors[0]!r}"
 
 
 def test_ac2_chmod_failure_leaves_no_lock_or_tmp(tmp_path, monkeypatch):
