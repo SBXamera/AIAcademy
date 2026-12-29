@@ -142,3 +142,11 @@ fakes; no real git, GitHub CLI or Claude command runs.
   starts with tests for the review's findings. (Claude, for Sam to decide)
 
 ## Open questions
+- A task whose reviewer approves with a condition is recorded as
+  `needs_human` (REQ-005-T1, 2026-12-29: "APPROVE (a human should confirm the
+  AC-1 test passes on Linux before merging)"). `check_merges` only asks GitHub
+  about `awaiting_merge` tasks, so after a person met the condition and merged
+  the PR, the task stayed `needs_human` and every run exited 4. A person had
+  to set the state file to `awaiting_merge` by hand before the run saw the
+  merge. Should `check_merges` also check `needs_human` tasks that have a PR
+  URL, and count a merged one as done?
