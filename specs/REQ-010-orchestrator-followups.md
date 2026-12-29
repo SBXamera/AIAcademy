@@ -150,3 +150,14 @@ fakes; no real git, GitHub CLI or Claude command runs.
   to set the state file to `awaiting_merge` by hand before the run saw the
   merge. Should `check_merges` also check `needs_human` tasks that have a PR
   URL, and count a merged one as done?
+- A launch failure costs nothing and starts no agent, but the orchestrator
+  counts it as an attempt and logs it as a failed run. Seen 2026-12-29 in
+  REQ-005: `claude` wasn't on the PATH, `run_agent` returned `not_found`,
+  the cost log got `worker,1,0.0000,false,not_found`, one of the task's
+  three attempts was used up, and the task went to `needs_human`; a person
+  reset the state file by hand. Should a launch failure (`not_found`, and
+  REQ-009's `bad_cwd` and `launch_failed`) stop the run with exit 4 without
+  using up an attempt, and should the cost log record it at all? Moved here
+  from REQ-009, which only makes sure every launch failure comes back as one
+  of those reasons. If REQ-010 relies on `bad_cwd` or `launch_failed`, it
+  also needs `REQ-009` in `depends_on`.
