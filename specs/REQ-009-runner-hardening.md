@@ -132,12 +132,9 @@ Every AC gets at least one test named `test_ac<N>_...`.
 - 2026-12-29: The project stays on Python 3.11. On the development machine,
   which also has 3.14 as its default `python`, the verify command is run with
   `py -3.11`, so AC-4 is checked on the version it is about. (Sam)
+- 2026-12-29: How the orchestrator counts a launch failure (attempts, cost
+  log) is decided in REQ-010, which owns `factory/orchestrate.py`. This spec
+  only makes sure every launch failure comes back as `not_found`, `bad_cwd`
+  or `launch_failed`. (Sam)
 
 ## Open questions
-- A launch failure (`not_found`, `bad_cwd`, `launch_failed`) costs nothing
-  and starts no agent, but today the orchestrator counts it as an attempt
-  and logs it as a failed run (see Why). Should it stop the run without
-  using up an attempt, and should the cost log record it at all? That
-  change is in `factory/orchestrate.py`, which this spec doesn't own: add
-  it to REQ-010, or to a new spec? REQ-009 only makes sure every launch
-  failure comes back as one of these reasons.
