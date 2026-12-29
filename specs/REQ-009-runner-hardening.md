@@ -28,6 +28,13 @@ paid agents unattended:
 - The cost log accepts `nan` and `inf` as costs, which would quietly break
   every budget comparison.
 
+Seen in a real run on 2026-12-29 (REQ-005): `claude` wasn't on the PATH of
+the shell that started the orchestrator, so `run_agent` returned `not_found`.
+The orchestrator logged it as a failed worker attempt (`attempt 1`,
+`0.0000` USD, `ok=false`), used up one of the task's three attempts, and set
+the task to `needs_human`. No agent ever started. A person had to reset the
+state file by hand before the real attempt could run.
+
 ## Scope
 - `run_agent` returns a result for every launch failure; it never raises one.
 - `run_agent` can't block on writing the prompt, on any Python version.
@@ -113,3 +120,10 @@ Every AC gets at least one test named `test_ac<N>_...`.
   Python 3.14. Should 3.11 be installed there (for example with the `py`
   launcher) so the verify command runs on the target version, or should the
   project facts change to 3.14?
+- A launch failure (`not_found`, `bad_cwd`, `launch_failed`) costs nothing
+  and starts no agent, but today the orchestrator counts it as an attempt
+  and logs it as a failed run (see Why). Should it stop the run without
+  using up an attempt, and should the cost log record it at all? That
+  change is in `factory/orchestrate.py`, which this spec doesn't own: add
+  it to REQ-010, or to a new spec? REQ-009 only makes sure every launch
+  failure comes back as one of these reasons.
