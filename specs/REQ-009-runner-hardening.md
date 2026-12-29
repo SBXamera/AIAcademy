@@ -63,7 +63,12 @@ No signature changes in `factory/agents.py`. Behaviour changes:
 - The prompt is written to a temporary file, encoded as UTF-8, and that file
   is the process's standard input. The file is deleted after the run, in
   every case.
-- The `taskkill` call on Windows has a time limit of 30 seconds.
+- The `taskkill` call on Windows has a time limit, the module constant
+  `KILL_TIMEOUT_S = 30` (seconds), passed as `subprocess.run(..., timeout=)`.
+  If it runs out (`subprocess.TimeoutExpired`), `run_agent` goes on to
+  `proc.kill()` as it does today and still returns `reason="timeout"`; it
+  never raises. Today that exception isn't caught, because it isn't an
+  `OSError`.
 - `spent_usd` raises `ValueError` naming the line number when `cost_usd` is
   `nan`, `inf`, `-inf` or below 0.
 
@@ -92,6 +97,13 @@ Every AC gets at least one test named `test_ac<N>_...`.
   `spent_usd` raises `ValueError` whose message contains `line 2`. A cost of
   `0.0000` is accepted.
 - AC-7: All REQ-006 tests in `tests/test_agents.py` still pass unchanged.
+- AC-8: On Windows (skipped elsewhere), given the fake sleeps longer than
+  `timeout_s=2` and the `taskkill` call never finishes (`subprocess.run` in
+  `factory.agents` patched to raise `subprocess.TimeoutExpired`, after
+  recording its arguments), `run_agent` returns `ok=False`,
+  `reason="timeout"`, `exit_code=-1` and doesn't raise; the recorded call
+  was `taskkill` with `timeout=KILL_TIMEOUT_S`; and the fake's process is
+  no longer running afterwards.
 
 ## Constraints
 - Python 3.11. Code in `factory/` uses the standard library only. Tests use pytest.
@@ -103,23 +115,25 @@ Every AC gets at least one test named `test_ac<N>_...`.
   if 3.11 isn't available (see Open questions).
 
 ## Decisions
-- (proposed) A missing or wrong working folder gets its own reason,
+- 2026-12-29: A missing or wrong working folder gets its own reason,
   `bad_cwd`, so the orchestrator doesn't mistake it for a missing CLI.
-  (Claude, for Sam to decide)
-- (proposed) Every other launch error becomes `launch_failed` instead of an
+  (Sam)
+- 2026-12-29: Every other launch error becomes `launch_failed` instead of an
   exception, so REQ-006's promise that `run_agent` returns a result holds for
-  all launch failures. (Claude, for Sam to decide)
-- (proposed) The prompt goes through a temporary file instead of a pipe, so
+  all launch failures. (Sam)
+- 2026-12-29: The prompt goes through a temporary file instead of a pipe, so
   writing it can never block, whatever the Python version or the agent does.
-  (Claude, for Sam to decide)
-- (proposed) Negative costs are rejected along with `nan` and `inf`; a real
-  run can't cost less than nothing. (Claude, for Sam to decide)
+  (Sam)
+- 2026-12-29: Negative costs are rejected along with `nan` and `inf`; a real
+  run can't cost less than nothing. (Sam)
+- 2026-12-29: The `taskkill` time limit gets its own criterion (AC-8), so the
+  scope item is tested and not only described. (Sam)
 
 ## Open questions
-- The project facts say Python 3.11, but the development machine has only
-  Python 3.14. Should 3.11 be installed there (for example with the `py`
-  launcher) so the verify command runs on the target version, or should the
-  project facts change to 3.14?
+- The project facts say Python 3.11. The development machine now has both
+  3.14 (the default `python`) and 3.11 (`py -3.11`, found 2026-12-29). Should
+  the verify command be run with 3.11 there, so AC-4 can be shown failing
+  before the change, or should the project facts change to 3.14?
 - A launch failure (`not_found`, `bad_cwd`, `launch_failed`) costs nothing
   and starts no agent, but today the orchestrator counts it as an attempt
   and logs it as a failed run (see Why). Should it stop the run without
