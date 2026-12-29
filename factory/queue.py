@@ -118,6 +118,7 @@ def _take_release_lock(queue_dir: Path, now: datetime) -> Path | None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump({"pid": os.getpid(), "locked_at": now.isoformat()}, f)
+        os.chmod(tmp_name, 0o644)
         try:
             os.link(tmp_name, lock_path)
             return lock_path
