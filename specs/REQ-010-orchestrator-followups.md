@@ -106,6 +106,8 @@ fakes; no real git, GitHub CLI or Claude command runs.
   enough budget starts a reviewer and no worker.
 - AC-6: A fake `run_agent` that raises `RuntimeError("boom")`: the run prints
   `RuntimeError` and `boom`, exits 4, and leaves no lock file and no
+  temporary checkout. The same with a fake that raises `KeyboardInterrupt`:
+  the run prints `KeyboardInterrupt`, exits 4, and leaves no lock file and no
   temporary checkout.
 - AC-7: REQ-007's AC-13 check fails a test that records `git branch -D` for
   any branch other than the plan branch, or `git worktree remove` of any
@@ -123,41 +125,28 @@ fakes; no real git, GitHub CLI or Claude command runs.
 ## Constraints
 - Python 3.11. Code in `factory/` uses the standard library only. Tests use pytest.
 - Must work on Linux. The verify command is also run on Windows during development.
+- On the development machine (Windows), run the verify command with
+  Python 3.11: `py -3.11 -m pytest tests -q`. The default `python` there is 3.14.
 - Tests never start the real Claude CLI, the real GitHub CLI or real `git`,
   and never reach the network.
 
 ## Decisions
-- (proposed) A run removes the plan branch and folder it created itself when
+- 2026-12-29: A run removes the plan branch and folder it created itself when
   it ends without a plan PR, but never anything it found at the start.
   REQ-007 already allows deleting what a run created in the same run.
-  (Claude, for Sam to decide)
-- (proposed) A worker's PR is recorded as soon as it's found, so running out
-  of budget before the review costs no extra worker run. (Claude, for Sam to
-  decide)
-- (proposed) Unexpected errors exit 4 ("a person is needed") instead of 1.
-  (Claude, for Sam to decide)
-- (proposed) `CLAUDE.md` and `worker.md` are brought in line with the
+  (Sam)
+- 2026-12-29: A worker's PR is recorded as soon as it's found, so running out
+  of budget before the review costs no extra worker run. (Sam)
+- 2026-12-29: Unexpected errors exit 4 ("a person is needed") instead of 1.
+  (Sam)
+- 2026-12-29: `CLAUDE.md` and `worker.md` are brought in line with the
   orchestrator: it counts attempts, rework is allowed whenever the prompt
   gives the PR's URL, the rework branch is always fast-forwarded, and rework
-  starts with tests for the review's findings. (Claude, for Sam to decide)
+  starts with tests for the review's findings. (Sam)
+- 2026-12-29: `KeyboardInterrupt` is tested in AC-6 like any other unexpected
+  error, so the Interface's promise is checked. (Sam)
+- 2026-12-29: The two open questions raised on 2026-12-29 (a merged
+  `needs_human` task, and launch failures using up an attempt) moved to
+  REQ-011, so this spec doesn't wait for REQ-009. (Sam)
 
 ## Open questions
-- A task whose reviewer approves with a condition is recorded as
-  `needs_human` (REQ-005-T1, 2026-12-29: "APPROVE (a human should confirm the
-  AC-1 test passes on Linux before merging)"). `check_merges` only asks GitHub
-  about `awaiting_merge` tasks, so after a person met the condition and merged
-  the PR, the task stayed `needs_human` and every run exited 4. A person had
-  to set the state file to `awaiting_merge` by hand before the run saw the
-  merge. Should `check_merges` also check `needs_human` tasks that have a PR
-  URL, and count a merged one as done?
-- A launch failure costs nothing and starts no agent, but the orchestrator
-  counts it as an attempt and logs it as a failed run. Seen 2026-12-29 in
-  REQ-005: `claude` wasn't on the PATH, `run_agent` returned `not_found`,
-  the cost log got `worker,1,0.0000,false,not_found`, one of the task's
-  three attempts was used up, and the task went to `needs_human`; a person
-  reset the state file by hand. Should a launch failure (`not_found`, and
-  REQ-009's `bad_cwd` and `launch_failed`) stop the run with exit 4 without
-  using up an attempt, and should the cost log record it at all? Moved here
-  from REQ-009, which only makes sure every launch failure comes back as one
-  of those reasons. If REQ-010 relies on `bad_cwd` or `launch_failed`, it
-  also needs `REQ-009` in `depends_on`.
