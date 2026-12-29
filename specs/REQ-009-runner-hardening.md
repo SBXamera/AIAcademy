@@ -109,10 +109,11 @@ Every AC gets at least one test named `test_ac<N>_...`.
 - Python 3.11. Code in `factory/` uses the standard library only. Tests use pytest.
 - Must work on Linux. The verify command is also run on Windows during development.
 - Tests never start the real Claude CLI and never reach the network.
-- On Python 3.14 (the development machine), `communicate` already writes the
-  prompt from a separate thread on Windows, so AC-4 may pass there before the
-  change. It must be shown failing on Python 3.11, or by reasoning in the PR
-  if 3.11 isn't available (see Open questions).
+- On the development machine (Windows), run the verify command with
+  Python 3.11: `py -3.11 -m pytest tests/test_agents.py tests/test_agents_hardening.py -q`.
+  The default `python` there is 3.14, whose `communicate` already writes the
+  prompt from a separate thread on Windows, so AC-4 could pass on 3.14 before
+  the change. Show AC-4 failing on 3.11 before the change, and say so in the PR.
 
 ## Decisions
 - 2026-12-29: A missing or wrong working folder gets its own reason,
@@ -128,12 +129,11 @@ Every AC gets at least one test named `test_ac<N>_...`.
   run can't cost less than nothing. (Sam)
 - 2026-12-29: The `taskkill` time limit gets its own criterion (AC-8), so the
   scope item is tested and not only described. (Sam)
+- 2026-12-29: The project stays on Python 3.11. On the development machine,
+  which also has 3.14 as its default `python`, the verify command is run with
+  `py -3.11`, so AC-4 is checked on the version it is about. (Sam)
 
 ## Open questions
-- The project facts say Python 3.11. The development machine now has both
-  3.14 (the default `python`) and 3.11 (`py -3.11`, found 2026-12-29). Should
-  the verify command be run with 3.11 there, so AC-4 can be shown failing
-  before the change, or should the project facts change to 3.14?
 - A launch failure (`not_found`, `bad_cwd`, `launch_failed`) costs nothing
   and starts no agent, but today the orchestrator counts it as an attempt
   and logs it as a failed run (see Why). Should it stop the run without
